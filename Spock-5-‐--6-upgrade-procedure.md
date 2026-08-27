@@ -4,7 +4,7 @@
 **Why there are preconditions at all.** pg_upgrade destroys three things.
 
 - **The inbound position** — can be preserved exactly, by recording it before the upgrade and putting it back afterwards.
-- **The outbound position** — cannot be preserved: a slot can only be created at the current position, so the debt must be zero first.
+- **The outbound position** — not preserved by this procedure: a slot can only be created at the current position, so the debt must be zero first. (From an old cluster of PostgreSQL 17 or later `pg_upgrade` does migrate logical slots, so N's outbound slot would in fact survive. Step 6 drops it deliberately anyway, so that the procedure is the same on every old major instead of branching on one.)
 - **The commit-timestamp SLRU** — cannot be preserved at all, and there is nothing to record. `pg_commit_ts` is never copied, so the new cluster starts with an empty SLRU and a fresh `oldestCommitTsXid`/`newestCommitTsXid` range. Every xid from before the upgrade falls outside that range, and its commit timestamp reads back as zero.
 
 ---
@@ -83,17 +83,28 @@
    FROM spock.subscription WHERE sub_name = 'sub_N_<peer>';
    ```
 
-   Add `sub_skip_schema` to that list on Spock 6; Spock 5 has no such column. `sub_skip_lsn` is recorded for information only — `sub_create` has no parameter for it and recreation resets it to `0/0`, so a non-zero value has to be re-applied by hand.
+   Add `sub_skip_schema` to that list where the column exists. It arrived in `spock--5.0.1--5.0.2.sql`, so every Spock from 5.0.2 onward has it — probe for it rather than deciding by major version (see step 9). `sub_skip_lsn` is recorded for information only — `sub_create` has no parameter for it and recreation resets it to `0/0`, so a non-zero value has to be re-applied by hand.
 
 5. **STOP AND VERIFY.** Run every check in Part 1. **If any fails, do not continue** — see *If a check fails*.
 
 ### Upgrade
 
-6. **Stop N cleanly and upgrade.** Keep `spock` in `shared_preload_libraries` throughout.
+6. **On each peer, drop the subscription to N — while N is still running.** Then stop N cleanly and upgrade. Keep `spock` in `shared_preload_libraries` throughout.
+
+   ```sql
+   -- on each peer, before N is stopped:
+   SELECT spock.sub_drop('sub_N_<peer>');
+   ```
+
+   **Why here rather than in step 9.** Step 3 stops N applying; until this runs, nothing stops the peers pulling *from* N, so the fence is only half a fence. Every peer's apply worker is retrying N's address in a loop, and whatever comes up at that address collects those connections — including the short-lived server `pg_upgrade` starts for its own checks, which then fails with `replication slot "…" is active for PID`, and the upgraded instance itself, reached before step 8 has restored anything.
+
+   Nothing is lost by dropping this early: requirement 5 already drove every peer's debt on N to zero, and requirement 7(b) already recorded what step 9 rebuilds from. Dropping while N is still reachable is also what lets `spock.sub_drop()` remove the slot on N — it can only do that while it can still connect to the provider, and otherwise logs `could not drop slot "…" on provider, you will probably have to drop it manually` and carries on. N then enters `pg_upgrade` with no logical slots at all.
 
    **N must stay off the write path until step 11.** It is startable and writable the moment this step finishes, but each peer's replacement slot is not created until step 9 — so anything written to N in between is before those slots' starting point and is skipped, exactly as an unfenced write would be.
 
 7. **Spock upgrades its own catalog on startup**, so no manual `ALTER EXTENSION spock UPDATE` is needed. The database manager compares `pg_extension.extversion` against the library's version and runs the upgrade itself, before it launches any apply worker.
+
+   **Re-establish the cluster-wide settings on N before step 8.** `pg_upgrade` does not carry `postgresql.auto.conf`, so anything set with `ALTER SYSTEM` is back at its default on the new cluster — requirement 2's `spock.enable_ddl_replication = off` among it. Requirement 2 is violated again the moment N starts, and nothing later in this procedure looks at it again.
 
 ### Restore
 
@@ -104,16 +115,18 @@
    SELECT pg_replication_origin_advance('spk_regression_n2_sub_n2_n1', '0/1B93898');
    ```
 
-   Confirm each landed:
+   Confirm each landed — **comparing as `pg_lsn`, not as text**:
 
    ```sql
-   SELECT external_id, remote_lsn FROM pg_replication_origin_status;
+   SELECT o.external_id, o.remote_lsn = '0/1B93898'::pg_lsn AS ok
+   FROM pg_replication_origin_status o;
    ```
 
-9. **On each peer** — the slot that lived on N died with it, and nothing recreates it. So drop and recreate that one subscription:
+   PostgreSQL 18 pads the low word to eight hex digits, so a position recorded on an older major as `0/1B93898` reads back as `0/01B93898`. It is the same value; a text comparison, or reading the two side by side, calls every correctly restored origin wrong.
+
+9. **On each peer** — recreate the subscription dropped in step 6. Nothing else recreates it, and its slot on N is gone:
 
    ```sql
-   SELECT spock.sub_drop('sub_N_<peer>');
    SELECT spock.sub_create(
        subscription_name     := 'sub_N_<peer>',
        provider_dsn          := '<N dsn>',
@@ -130,7 +143,7 @@
 
    The five replication options come from the record; the last three are fixed by the procedure. Passing the literal defaults instead is the quiet way to lose data here: `replication_sets` defaults to `{default,default_insert_only,ddl_sql}`, so a subscription that carried anything else comes back carrying less, with no error and no log line.
 
-   **The parameter set is version-dependent.** Spock 5 has neither a `sub_skip_schema` column nor a `skip_schema` argument, both of which Spock 6 has — so when Spock is upgraded in the same window and the peers may be on either version, omit that argument on a Spock 5 peer. Ask the peer what it supports (`pg_attribute` for the column, `pg_proc.proargnames` for the argument) rather than assuming a fixed list.
+   **The parameter set is version-dependent, but not along the Spock 5 / Spock 6 line.** Both the `sub_skip_schema` column and the `skip_schema` argument arrived in `spock--5.0.1--5.0.2.sql`, so every Spock from 5.0.2 onward has them and only 5.0.0 and 5.0.1 do not. Ask the peer what it supports (`pg_attribute` for the column, `pg_proc.proargnames` for the argument) rather than assuming a fixed list — which is what makes this correct without knowing the version at all.
 
    `synchronize_data := false` is safe **only because requirement 5 held**.
 
